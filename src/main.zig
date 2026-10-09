@@ -331,6 +331,50 @@ fn list(cdn: *tact.Cdn, patterns: []const []const u8, flags: Flags) !void {
     note("[list] install: {d} files, {d:.1} MB (--root lists the full catalog)\n", .{ n, mb(total) });
 }
 
+/// Products whose root manifest is empty (the Diablo 1 build) carry their files in the install
+/// manifest only: extract those by install name, keep the relative paths, verify every file
+/// against its manifest content key (Cdn.extract does) and write MANIFEST.md5 beside them.
+fn extractInstall(gpa: std.mem.Allocator, cdn: *tact.Cdn, patterns: []const []const u8, dest: []const u8, flags: Flags) !void {
+    var sums = std.array_list.Managed(u8).init(gpa);
+    defer sums.deinit();
+    var wrote: usize = 0;
+    var have: usize = 0;
+    var failed: usize = 0;
+    for (try cdn.install()) |e| {
+        if (!matchAny(patterns, e.name)) continue;
+        const rel = if (flags.flat) std.fs.path.basename(e.name) else e.name;
+        const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dest, rel });
+        defer gpa.free(path);
+        const hex = std.fmt.bytesToHex(e.ckey, .lower);
+        try sums.print("{s}  {s}\n", .{ hex, rel });
+        if (flags.dry_run) {
+            try out.print("{d:>12}  {s}\n", .{ e.size, e.name });
+            continue;
+        }
+        if (std.Io.Dir.cwd().statFile(io_, path, .{})) |st| {
+            if (st.size == e.size) {
+                have += 1;
+                continue;
+            }
+        } else |_| {}
+        const data = cdn.extract(e.ckey) catch |err| {
+            std.debug.print("  {s}: {s}\n", .{ e.name, @errorName(err) });
+            failed += 1;
+            continue;
+        };
+        defer gpa.free(data);
+        try write(path, data);
+        wrote += 1;
+    }
+    if (!flags.dry_run) {
+        const mpath = try std.fmt.allocPrint(gpa, "{s}/MANIFEST.md5", .{dest});
+        defer gpa.free(mpath);
+        try write(mpath, sums.items);
+    }
+    note("[extract] install manifest: {d} written, {d} already there, {d} failed\n", .{ wrote, have, failed });
+    if (failed != 0) return error.ExtractFailed;
+}
+
 fn fetch(cdn: *tact.Cdn, names: []const []const u8, out_dir: ?[]const u8) !void {
     for (names) |name| {
         const data = cdn.extractInstall(name) catch |err| {
@@ -353,7 +397,8 @@ fn fetch(cdn: *tact.Cdn, names: []const []const u8, out_dir: ?[]const u8) !void 
 }
 
 fn extract(gpa: std.mem.Allocator, cdn: *tact.Cdn, patterns: []const []const u8, dest: []const u8, flags: Flags) !void {
-    const entries = try cdn.root();
+    const entries = cdn.root() catch &.{};
+    if (entries.len == 0) return extractInstall(gpa, cdn, patterns, dest, flags);
     // Resolve every wanted file to its archive slot first, so the extraction runs in
     // archive order: one sequential pass over the pool/CDN instead of random seeks.
     const enc = try cdn.encoding();

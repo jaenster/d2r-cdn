@@ -184,7 +184,7 @@ pub const Blob = struct {
     ext: []const u8 = "",
     role: Role,
 
-    pub const Role = enum { build_config, cdn_config, system, archive_index, archive };
+    pub const Role = enum { build_config, cdn_config, system, archive_index, archive, loose };
 };
 
 pub const Fetched = enum { skipped, downloaded, resumed, failed };
@@ -663,6 +663,21 @@ pub const Cdn = struct {
             if (set.max_archives != 0 and i >= set.max_archives) break;
             try list.append(.{ .kind = "data", .hash = ah, .ext = ".index", .role = .archive_index });
             if (!set.indices_only) try list.append(.{ .kind = "data", .hash = ah, .role = .archive });
+        }
+        // Large install files (Diablo 1's MPQs) are not in an archive: each is its own data
+        // blob under its encoding key. Without these the mirror could not rebuild the install.
+        if (!set.indices_only) {
+            const enc = try self.encoding();
+            const locs = try self.locations();
+            var seen = std.AutoHashMap(Hash, void).init(a);
+            defer seen.deinit();
+            for (try self.install()) |e| {
+                const ek = enc.get(e.ckey) orelse continue;
+                if (locs.get(ek) != null) continue;
+                if ((try seen.getOrPut(ek)).found_existing) continue;
+                const hex = hexHash(ek);
+                try list.append(.{ .kind = "data", .hash = try a.dupe(u8, &hex), .role = .loose });
+            }
         }
         return list.toOwnedSlice();
     }
