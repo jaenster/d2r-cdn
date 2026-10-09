@@ -297,10 +297,19 @@ pub const Cdn = struct {
         if (crow.len == 0) return error.NoCdnRow;
 
         var hosts = std.mem.tokenizeScalar(u8, field(crow, 2), ' ');
-        const host = self.opts.cdn_host orelse hosts.next() orelse return error.NoCdnHost;
-        self.base = try std.fmt.allocPrint(a, "http://{s}/{s}", .{ host, field(crow, 1) });
+        var host = self.opts.cdn_host orelse hosts.next() orelse return error.NoCdnHost;
+        // A --cdn-host may name its scheme ("https://mirror.d2up.net"); Blizzard's own hosts are plain http.
+        var scheme: []const u8 = "http";
+        if (std.mem.startsWith(u8, host, "https://")) {
+            scheme = "https";
+            host = host["https://".len..];
+            const now = std.Io.Clock.real.now(io);
+            try self.client.ca_bundle.rescan(a, io, now);
+            self.client.now = now;
+        } else if (std.mem.startsWith(u8, host, "http://")) host = host["http://".len..];
+        self.base = try std.fmt.allocPrint(a, "{s}://{s}/{s}", .{ scheme, host, field(crow, 1) });
         const cpath = if (field(crow, 4).len != 0) field(crow, 4) else "tpr/configs/data";
-        self.config_base = try std.fmt.allocPrint(a, "http://{s}/{s}", .{ host, cpath });
+        self.config_base = try std.fmt.allocPrint(a, "{s}://{s}/{s}", .{ scheme, host, cpath });
 
         self.region = field(vrow, 0);
         self.build_config = field(vrow, 1);
