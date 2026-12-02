@@ -41,6 +41,7 @@ const usage =
     \\  extract  --flat        write basenames into one directory
     \\           --dry-run     list what would be written, extract nothing
     \\  watch    --interval <s>  loop every s seconds (default: one pass and exit)
+    \\           --stagger <n>   one of n replicas: offset the first pass by my slot
     \\           --data          mirror the full build when a new one appears
     \\  steam    --app <spec,..> Steam apps, each <appid>[@<seconds>][:<branch>]: poll no
     \\                           more often than that, capture only that branch
@@ -252,7 +253,7 @@ pub fn main(init: std.process.Init) !void {
         const spec = if (rest.items.len > 0) rest.items[0] else out_path orelse fail("mirror needs a destination", .{});
         const dest = tact.Store.open(gpa, io_, spec, opts.s3) catch |err| fail("pool {s}: {s}", .{ spec, @errorName(err) });
         defer dest.close();
-        _ = try mirror(cdn, dest, flags);
+        _ = try mirror(cdn, dest, flags, null);
     } else {
         fail("unknown command '{s}' (try --help)", .{cmd});
     }
@@ -413,7 +414,7 @@ fn extract(gpa: std.mem.Allocator, cdn: *tact.Cdn, patterns: []const []const u8,
     if (!flags.dry_run) note("[extract] done: {d} written ({d:.1} MB), {d} already there, {d} failed\n", .{ wrote, mb(bytes), have, failed });
 }
 
-fn mirror(cdn: *tact.Cdn, dest: *tact.Store, flags: Flags) !u64 {
+fn mirror(cdn: *tact.Cdn, dest: *tact.Store, flags: Flags, lease: ?*MirrorLease) !u64 {
     const blobs = try cdn.blobs(cdn.gpa, .{ .indices_only = flags.indices, .max_archives = flags.max });
     defer cdn.gpa.free(blobs);
     note("[mirror] {s} build {s} -> {s}  ({d} blobs)\n", .{ cdn.opts.product, cdn.version, dest.spec, blobs.len });
@@ -421,6 +422,7 @@ fn mirror(cdn: *tact.Cdn, dest: *tact.Store, flags: Flags) !u64 {
     var got: u64 = 0;
     var failed: usize = 0;
     for (blobs) |b| {
+        if (lease) |l| l.renew();
         const st = cdn.download(dest, b) catch tact.Fetched.failed;
         switch (st) {
             .skipped => note("s", .{}),
@@ -468,6 +470,7 @@ fn watch(gpa: std.mem.Allocator, arena: std.mem.Allocator, base_opts: tact.Optio
     defer pool.close();
 
     note("[watch] {d} product channels -> {s}\n", .{ products.items.len, root.spec });
+    const turn = try Turn.begin("watch", flags);
     var pass_arena = std.heap.ArenaAllocator.init(gpa);
     defer pass_arena.deinit();
     while (true) {
@@ -479,7 +482,7 @@ fn watch(gpa: std.mem.Allocator, arena: std.mem.Allocator, base_opts: tact.Optio
         }
         if (flags.interval == 0) return;
         _ = pass_arena.reset(.retain_capacity); // a pass leaves nothing behind but state
-        try io_.sleep(.fromMilliseconds(@as(i64, flags.interval) * 1000), .awake);
+        try turn.wait();
     }
 }
 
@@ -533,9 +536,25 @@ fn scanProduct(gpa: std.mem.Allocator, a: std.mem.Allocator, base_opts: tact.Opt
     if (flags.data and !enc) {
         const done = try readState(a, root, product, ".data");
         if (!std.mem.eql(u8, done, cdn.build_config)) {
-            try alert(a, flags.webhook, try std.fmt.allocPrint(a, "{s} DOWNLOADING {s} ...", .{ product, cdn.version }));
-            const n = mirror(cdn, pool, flags) catch {
-                try alert(a, flags.webhook, try std.fmt.allocPrint(a, "{s} download FAILED {s} (will retry)", .{ product, cdn.version }));
+            // Staggered watchers on one bucket all see the new build, minutes before the
+            // first of them has it mirrored. Only one mirrors it and only one says so;
+            // the rest leave it alone until it is done or its holder stops renewing.
+            const held = tact.Lease.parse(try readState(a, root, product, ".data-lease"));
+            var lease = MirrorLease{ .a = a, .root = root, .product = product, .build = cdn.build_config, .me = try hostname(a) };
+            if (!held.free(cdn.build_config, lease.me, nowSecs(), lease_ttl)) {
+                note("[watch] {s}: {s} is mirroring {s}\n", .{ product, held.holder, cdn.version });
+                return;
+            }
+            try lease.take();
+            const first = !held.announced(cdn.build_config);
+            if (first) try alert(a, flags.webhook, try std.fmt.allocPrint(a, "{s} DOWNLOADING {s} ...", .{ product, cdn.version }));
+            const n = mirror(cdn, pool, flags, &lease) catch |err| {
+                // Whichever replica comes next tries again; only the first failure is news.
+                lease.release();
+                if (first)
+                    try alert(a, flags.webhook, try std.fmt.allocPrint(a, "{s} download FAILED {s} (will retry)", .{ product, cdn.version }))
+                else
+                    note("[watch] {s}: mirror {s}: {s}\n", .{ product, cdn.version, @errorName(err) });
                 return;
             };
             try writeState(a, root, product, ".data", cdn.build_config);
@@ -549,6 +568,43 @@ fn scanProduct(gpa: std.mem.Allocator, a: std.mem.Allocator, base_opts: tact.Opt
         }
     }
 }
+
+/// A mirror takes minutes and a lease lapses after this long unrenewed; the holder
+/// renews it every `lease_renew` seconds while blobs keep coming.
+const lease_ttl: i64 = 10 * 60;
+const lease_renew: i64 = 60;
+
+/// This watcher's claim on mirroring one build, kept in `state/<product>.data-lease`.
+const MirrorLease = struct {
+    a: std.mem.Allocator,
+    root: *tact.Store,
+    product: []const u8,
+    build: []const u8,
+    me: []const u8,
+    at: i64 = 0,
+
+    fn take(self: *MirrorLease) !void {
+        self.at = nowSecs();
+        try self.write();
+    }
+
+    fn renew(self: *MirrorLease) void {
+        const now = nowSecs();
+        if (now - self.at < lease_renew) return;
+        self.at = now;
+        self.write() catch |err| note("\n[watch] {s}: lease: {s}\n", .{ self.product, @errorName(err) });
+    }
+
+    /// Let the next watcher retry at once, without announcing the build again.
+    fn release(self: *MirrorLease) void {
+        self.at = 0;
+        self.write() catch {};
+    }
+
+    fn write(self: *MirrorLease) !void {
+        try writeState(self.a, self.root, self.product, ".data-lease", try std.fmt.allocPrint(self.a, "{s} {d} {s}", .{ self.build, self.at, self.me }));
+    }
+};
 
 /// Decode this build's install files (the exes and dlls) into
 /// `binaries/<product>-<build>/`. Cheap next to the archives - about 88MB for osi -
@@ -608,18 +664,7 @@ fn steamWatch(gpa: std.mem.Allocator, arena: std.mem.Allocator, base_opts: tact.
     const last = try arena.alloc(i64, apps.len);
     @memset(last, 0);
 
-    // Several replicas watching the same thing should spread themselves across the
-    // interval rather than all polling at once: the point of running them on separate
-    // hosts is separate egress, which is wasted if they fire together. The slot comes
-    // from the pod's own ordinal, so nothing has to be configured per replica, and is
-    // held to the wall clock so the replicas stay evenly apart.
-    const slot: u32 = if (flags.stagger > 1) ordinal() % flags.stagger else 0;
-    const slots: u32 = @max(flags.stagger, 1);
-    if (flags.stagger > 1 and flags.interval != 0) {
-        const wait = tact.steam.untilSlot(nowMs(), flags.interval, slot, slots);
-        note("[steam] replica {d}/{d}: first pass in {d}s\n", .{ slot, slots, @divTrunc(wait, 1000) });
-        try io_.sleep(.fromMilliseconds(wait), .awake);
-    }
+    const turn = try Turn.begin("steam", flags);
 
     var pass_arena = std.heap.ArenaAllocator.init(gpa);
     defer pass_arena.deinit();
@@ -644,8 +689,45 @@ fn steamWatch(gpa: std.mem.Allocator, arena: std.mem.Allocator, base_opts: tact.
         } else {
             delay = flags.interval;
         }
-        try io_.sleep(.fromMilliseconds(tact.steam.untilSlot(nowMs(), flags.interval, slot, slots)), .awake);
+        try turn.wait();
     }
+}
+
+/// When a looping command's next pass is due. Several replicas watching the same thing
+/// should spread themselves across the interval rather than all polling at once: the
+/// point of running them on separate hosts is separate egress, which is wasted if they
+/// fire together. The slot comes from the pod's own ordinal, so nothing has to be
+/// configured per replica, and is held to the wall clock so the replicas stay evenly
+/// apart.
+const Turn = struct {
+    interval: u32,
+    slot: u32 = 0,
+    slots: u32 = 1,
+
+    /// Work out this replica's slot and, when staggered, sleep until its first turn.
+    fn begin(tag: []const u8, flags: Flags) !Turn {
+        const t: Turn = if (flags.stagger > 1)
+            .{ .interval = flags.interval, .slot = ordinal() % flags.stagger, .slots = flags.stagger }
+        else
+            .{ .interval = flags.interval };
+        if (t.slots > 1 and t.interval != 0) {
+            const ms = tact.steam.untilSlot(nowMs(), t.interval, t.slot, t.slots);
+            note("[{s}] replica {d}/{d}: first pass in {d}s\n", .{ tag, t.slot, t.slots, @divTrunc(ms, 1000) });
+            try io_.sleep(.fromMilliseconds(ms), .awake);
+        }
+        return t;
+    }
+
+    /// Sleep until this replica's next slot. A pass that overran it waits for the one
+    /// after, so the replicas never drift onto each other.
+    fn wait(self: Turn) !void {
+        try io_.sleep(.fromMilliseconds(tact.steam.untilSlot(nowMs(), self.interval, self.slot, self.slots)), .awake);
+    }
+};
+
+fn hostname(a: std.mem.Allocator) ![]const u8 {
+    var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    return a.dupe(u8, std.posix.gethostname(&buf) catch "unknown");
 }
 
 /// This replica's number, from the trailing digits of the hostname - which for a

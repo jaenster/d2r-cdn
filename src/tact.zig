@@ -20,6 +20,7 @@ pub const s3 = @import("s3.zig");
 pub const steam = @import("steam.zig");
 pub const store = @import("store.zig");
 pub const Store = store.Store;
+pub const Lease = store.Lease;
 pub const ObjectWriter = store.ObjectWriter;
 
 pub const Hash = [16]u8;
@@ -790,6 +791,7 @@ pub fn globMatch(pattern: []const u8, name: []const u8) bool {
 
 test {
     _ = steam;
+    _ = store;
 }
 
 test "blte round-trip of a raw single chunk" {

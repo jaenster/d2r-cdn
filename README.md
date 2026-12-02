@@ -68,6 +68,19 @@ d2r-cdn --pool s3://my-bucket/d2r/pool list     # reads blobs back out of the bu
 
 Signing is SigV4 over `std.http`, path-style addressing, no SDK.
 
+Several watchers can share one bucket. `--stagger <n>` makes each one of `n` replicas,
+its slot taken from the trailing digits of its hostname (a StatefulSet pod's ordinal),
+and holds its passes to that slot on the wall clock - three replicas at
+`--interval 180 --stagger 3` read every channel once a minute between them, each from
+its own host. A new build is mirrored by whichever watcher sees it first: it leaves a
+lease under `state/<product>.data-lease` and renews it while it works, and the others
+leave the build alone until it is done or the lease lapses, so it is announced and
+downloaded once.
+
+```
+d2r-cdn watch s3://my-bucket/d2r --interval 180 --stagger 3 --data
+```
+
 ### Steam
 
 D2R also ships on Steam (appid 2536520), and `steam` reports what it is serving:

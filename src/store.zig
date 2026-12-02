@@ -250,3 +250,57 @@ pub const ObjectWriter = struct {
         }
     }
 };
+
+/// A claim on work that several processes sharing one store could each start - the
+/// same new build seen by every watcher on a bucket. It is one line, `<what>
+/// <unix-secs> <holder>`, and only advisory: a store has no compare-and-swap, so it
+/// relies on the claimants not looking at the same instant, which staggered replicas
+/// never do. A holder renews it while it works; one that died lets it lapse.
+pub const Lease = struct {
+    what: []const u8 = "",
+    at: i64 = 0,
+    holder: []const u8 = "",
+
+    pub fn parse(text: []const u8) Lease {
+        var it = std.mem.tokenizeScalar(u8, text, ' ');
+        const what = it.next() orelse return .{};
+        const at = std.fmt.parseInt(i64, it.next() orelse "", 10) catch 0;
+        return .{ .what = what, .at = at, .holder = it.next() orelse "" };
+    }
+
+    /// Whether `me` may work on `what` at `now`: always for something else, otherwise
+    /// only as its holder or once it has gone `ttl` seconds unrenewed.
+    pub fn free(self: Lease, what: []const u8, me: []const u8, now: i64, ttl: i64) bool {
+        if (!std.mem.eql(u8, self.what, what)) return true;
+        return std.mem.eql(u8, self.holder, me) or now - self.at >= ttl;
+    }
+
+    /// Whether `what` was claimed before, i.e. somebody already said it was starting.
+    pub fn announced(self: Lease, what: []const u8) bool {
+        return std.mem.eql(u8, self.what, what);
+    }
+};
+
+test "lease" {
+    const t = std.testing;
+    const none = Lease.parse("");
+    try t.expect(none.free("b1", "pod-0", 1000, 600));
+    try t.expect(!none.announced("b1"));
+
+    const l = Lease.parse("b1 1000 pod-1");
+    try t.expectEqualStrings("pod-1", l.holder);
+    try t.expectEqual(@as(i64, 1000), l.at);
+    // Someone else's, still fresh: hands off.
+    try t.expect(!l.free("b1", "pod-0", 1599, 600));
+    // Lapsed, or mine (a restarted pod keeps its name): take it.
+    try t.expect(l.free("b1", "pod-0", 1600, 600));
+    try t.expect(l.free("b1", "pod-1", 1001, 600));
+    // A different build is not covered at all.
+    try t.expect(l.free("b2", "pod-0", 1001, 600));
+    try t.expect(l.announced("b1"));
+    try t.expect(!l.announced("b2"));
+    // A released lease (time 0) is free to anyone but still announced.
+    const r = Lease.parse("b1 0 pod-1");
+    try t.expect(r.free("b1", "pod-0", 1001, 600));
+    try t.expect(r.announced("b1"));
+}
