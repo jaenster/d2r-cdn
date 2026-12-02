@@ -474,12 +474,15 @@ fn watch(gpa: std.mem.Allocator, arena: std.mem.Allocator, base_opts: tact.Optio
     var pass_arena = std.heap.ArenaAllocator.init(gpa);
     defer pass_arena.deinit();
     while (true) {
+        const start = nowMs();
         for (products.items) |p| {
             scanProduct(gpa, pass_arena.allocator(), base_opts, p, root, pool, flags) catch |err| switch (err) {
                 error.NoBuild, error.HttpStatus, error.NoCdnRow => {},
                 else => note("[watch] {s}: {s}\n", .{ p, @errorName(err) }),
             };
         }
+        // One line per pass, so a quiet watcher can still be seen keeping its slot.
+        note("[watch] pass done in {d}s\n", .{@divTrunc(nowMs() - start, 1000)});
         if (flags.interval == 0) return;
         _ = pass_arena.reset(.retain_capacity); // a pass leaves nothing behind but state
         try turn.wait();
