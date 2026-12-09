@@ -501,11 +501,19 @@ fn scanProduct(gpa: std.mem.Allocator, a: std.mem.Allocator, base_opts: tact.Opt
     const tag = if (enc) "ENCRYPTED" else "PLAINTEXT";
 
     // A confirmed encrypted -> plaintext transition is the interesting event: an
-    // internal channel that just became readable.
+    // internal channel that just became readable. `open` fails rather than reporting
+    // a config it could not fetch, so `enc` here is a read that completed. Said once
+    // per build: a channel that flips back and forth on one build is not news twice.
     const enc_state = try readState(a, root, product, ".enc");
-    if (std.mem.eql(u8, enc_state, "1") and !enc)
-        try alert(a, flags.webhook, try std.fmt.allocPrint(a, "@@@ {s} WENT PLAINTEXT (was encrypted) - {s} - POSSIBLE INTERNAL LEAK @@@", .{ product, cdn.version }));
-    try writeState(a, root, product, ".enc", if (enc) "1" else "0");
+    if (std.mem.eql(u8, enc_state, "1") and !enc) {
+        const alerted = try readState(a, root, product, ".plain-alert");
+        if (!std.mem.eql(u8, alerted, cdn.build_config)) {
+            try alert(a, flags.webhook, try std.fmt.allocPrint(a, "@@@ {s} WENT PLAINTEXT (was encrypted) - {s} - POSSIBLE INTERNAL LEAK @@@", .{ product, cdn.version }));
+            try writeState(a, root, product, ".plain-alert", cdn.build_config);
+        }
+    }
+    const enc_now = if (enc) "1" else "0";
+    if (!std.mem.eql(u8, enc_state, enc_now)) try writeState(a, root, product, ".enc", enc_now);
 
     const last = try readState(a, root, product, "");
     if (!std.mem.eql(u8, last, cdn.build_config)) {

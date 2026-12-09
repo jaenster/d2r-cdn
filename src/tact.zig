@@ -281,6 +281,14 @@ pub const Cdn = struct {
             .cdn_cfg = "",
         };
 
+        // The client's pooled sockets are not arena memory: a channel with no build is
+        // the common case, and dropping the arena alone left its version-service
+        // connection open on every pass until the ephemeral ports ran out.
+        errdefer {
+            if (self.pool) |st| st.close();
+            self.client.deinit();
+        }
+
         if (self.opts.pool) |spec| self.pool = try Store.open(gpa, io, spec, self.opts.s3);
 
         const vrow = regionLine(try self.service("versions"), self.opts.region, self.opts.any_region);
@@ -301,9 +309,10 @@ pub const Cdn = struct {
         self.version = field(vrow, 5);
         self.product_config = field(vrow, 6);
         // An encrypted channel serves unreadable configs; that is a state to report,
-        // not a failure to open.
-        self.build_cfg = self.readConfig(self.build_config) catch "";
-        self.cdn_cfg = self.readConfig(self.cdn_config) catch "";
+        // not a failure to open. A config that could not be fetched at all is a
+        // failure: read as "unreadable" it would pass for an encrypted channel.
+        self.build_cfg = try self.readConfigOrEmpty(self.build_config);
+        self.cdn_cfg = try self.readConfigOrEmpty(self.cdn_config);
         return self;
     }
 
@@ -408,6 +417,16 @@ pub const Cdn = struct {
         const key = try blobKey(self.gpa, kind, hash, ext);
         defer self.gpa.free(key);
         try st.writeObject(self.gpa, key, data);
+    }
+
+    /// A config the CDN refused (by status) as empty text; a transport failure as the
+    /// error it is.
+    fn readConfigOrEmpty(self: *Cdn, hash: []const u8) ![]u8 {
+        if (hash.len == 0) return &.{};
+        return self.readConfig(hash) catch |err| switch (err) {
+            error.HttpStatus, error.BadHash => &.{},
+            else => err,
+        };
     }
 
     /// A config blob (plain text), by hash.
