@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
 
     const run = b.addRunArtifact(cli);
     run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     b.step("run", "Run the CLI: zig build run -- info").dependOn(&run.step);
 
     // the smallest possible library user, kept building so the documented API stays honest

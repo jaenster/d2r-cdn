@@ -2,7 +2,7 @@
     .name = .d2r_cdn,
     .version = "0.1.0",
     .fingerprint = 0x5a512af009a6fcea,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
         "build.zig.zon",

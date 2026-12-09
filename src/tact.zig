@@ -826,7 +826,7 @@ pub fn parseIndex(a: std.mem.Allocator, idx: []const u8, arch: u32, m: *std.Auto
             const pos = pg * blk + e * ent;
             if (pos + ent > idx.len) break :outer;
             const key = idx[pos..][0..kb];
-            if (std.mem.eql(u8, key[0..16], "\x00" ** 16)) continue;
+            if (std.mem.eql(u8, key[0..16], &@as([16]u8, @splat(0)))) continue;
             cnt += 1;
             var ek: Hash = undefined;
             @memcpy(&ek, key[0..16]);

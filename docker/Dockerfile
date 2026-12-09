@@ -5,16 +5,21 @@
 #   docker build -f docker/Dockerfile -t d2r-cdn .     (from the repo root)
 #   docker run --rm d2r-cdn info
 FROM --platform=$BUILDPLATFORM alpine:3.22 AS build
-ARG ZIG_VERSION=0.16.0
+# The checksums are ziglang.org/download/index.json's shasum for this version; bump all three together.
+ARG ZIG_VERSION=0.17.1
+ARG ZIG_SHA256_X86_64=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+ARG ZIG_SHA256_AARCH64=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
 ARG BUILDARCH
 ARG TARGETARCH
 RUN apk add --no-cache curl tar xz && \
     case "$BUILDARCH" in \
-      amd64) host=x86_64 ;; \
-      arm64) host=aarch64 ;; \
+      amd64) host=x86_64; sum="$ZIG_SHA256_X86_64" ;; \
+      arm64) host=aarch64; sum="$ZIG_SHA256_AARCH64" ;; \
       *) echo "no zig build for $BUILDARCH" >&2; exit 1 ;; \
     esac && \
-    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${host}-linux-${ZIG_VERSION}.tar.xz" | tar -xJ -C /opt && \
+    curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-${host}-linux-${ZIG_VERSION}.tar.xz" && \
+    echo "$sum  /tmp/zig.tar.xz" | sha256sum -c - && \
+    tar -xJf /tmp/zig.tar.xz -C /opt && rm /tmp/zig.tar.xz && \
     ln -s "/opt/zig-${host}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
 WORKDIR /src
 COPY build.zig build.zig.zon ./
