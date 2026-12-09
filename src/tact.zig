@@ -207,6 +207,14 @@ pub const Options = struct {
     /// Use the first data row when `region` has none (dev channels are often
     /// published for a single region only).
     any_region: bool = true,
+    /// Open this build instead of the one the version service lists - a build that
+    /// has rotated out, read back from a pool that still holds it. Both hashes, or
+    /// neither.
+    build_config: ?[]const u8 = null,
+    cdn_config: ?[]const u8 = null,
+    /// What to call a pinned build (the service's VersionsName); its build-name
+    /// when not given.
+    version: ?[]const u8 = null,
 };
 
 /// A resolved product build. `open` does the version-service handshake and reads the
@@ -268,6 +276,9 @@ pub const Cdn = struct {
                 .s3 = opts.s3,
                 .cache = opts.cache,
                 .any_region = opts.any_region,
+                .build_config = if (opts.build_config) |h| try a.dupe(u8, h) else null,
+                .cdn_config = if (opts.cdn_config) |h| try a.dupe(u8, h) else null,
+                .version = if (opts.version) |v| try a.dupe(u8, v) else null,
             },
             .region = opts.region,
             .base = "",
@@ -291,8 +302,10 @@ pub const Cdn = struct {
 
         if (self.opts.pool) |spec| self.pool = try Store.open(gpa, io, spec, self.opts.s3);
 
-        const vrow = regionLine(try self.service("versions"), self.opts.region, self.opts.any_region);
-        if (vrow.len == 0) return error.NoBuild;
+        const pinned = self.opts.build_config != null;
+        if (pinned != (self.opts.cdn_config != null)) return error.HalfPinned;
+        const vrow = if (pinned) "" else regionLine(try self.service("versions"), self.opts.region, self.opts.any_region);
+        if (!pinned and vrow.len == 0) return error.NoBuild;
         const crow = regionLine(try self.service("cdns"), self.opts.region, self.opts.any_region);
         if (crow.len == 0) return error.NoCdnRow;
 
@@ -311,17 +324,27 @@ pub const Cdn = struct {
         const cpath = if (field(crow, 4).len != 0) field(crow, 4) else "tpr/configs/data";
         self.config_base = try std.fmt.allocPrint(a, "{s}://{s}/{s}", .{ scheme, host, cpath });
 
-        self.region = field(vrow, 0);
-        self.build_config = field(vrow, 1);
-        self.cdn_config = field(vrow, 2);
-        self.build_id = field(vrow, 4);
-        self.version = field(vrow, 5);
-        self.product_config = field(vrow, 6);
+        if (pinned) {
+            self.region = field(crow, 0);
+            self.build_config = self.opts.build_config.?;
+            self.cdn_config = self.opts.cdn_config.?;
+        } else {
+            self.region = field(vrow, 0);
+            self.build_config = field(vrow, 1);
+            self.cdn_config = field(vrow, 2);
+            self.build_id = field(vrow, 4);
+            self.version = field(vrow, 5);
+            self.product_config = field(vrow, 6);
+        }
         // An encrypted channel serves unreadable configs; that is a state to report,
         // not a failure to open. A config that could not be fetched at all is a
         // failure: read as "unreadable" it would pass for an encrypted channel.
         self.build_cfg = try self.readConfigOrEmpty(self.build_config);
         self.cdn_cfg = try self.readConfigOrEmpty(self.cdn_config);
+        if (pinned) {
+            self.build_id = cfgValue(self.build_cfg, "build-name");
+            self.version = self.opts.version orelse self.build_id;
+        }
         return self;
     }
 

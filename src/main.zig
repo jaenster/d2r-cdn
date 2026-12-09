@@ -29,6 +29,9 @@ const usage =
     \\      --cdn-host <h>     force a CDN host (e.g. level3.blizzard.com)
     \\      --pool <dest>      read blobs from this mirror before the network
     \\      --cache            also write fetched blobs into --pool
+    \\      --build-config <h> open this build, not the listed one (with --cdn-config;
+    \\      --cdn-config <h>   a rotated-out build has to come from --pool)
+    \\      --version <name>   what to call that build (default: its build-name)
     \\  -o, --out <path>       output directory (fetch/extract) or file ("-" = stdout)
     \\  -q, --quiet            no progress on stderr
     \\
@@ -135,6 +138,12 @@ pub fn main(init: std.process.Init) !void {
             opts.pool = args.value(arg);
         } else if (std.mem.eql(u8, arg, "--cache")) {
             opts.cache = true;
+        } else if (std.mem.eql(u8, arg, "--build-config")) {
+            opts.build_config = args.value(arg);
+        } else if (std.mem.eql(u8, arg, "--cdn-config")) {
+            opts.cdn_config = args.value(arg);
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            opts.version = args.value(arg);
         } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--out")) {
             out_path = args.value(arg);
         } else if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet")) {
@@ -216,6 +225,7 @@ pub fn main(init: std.process.Init) !void {
 
     const cdn = tact.Cdn.open(gpa, io_, opts) catch |err| switch (err) {
         error.NoBuild => fail("no build for product '{s}' (region {s})", .{ opts.product, opts.region }),
+        error.HalfPinned => fail("--build-config and --cdn-config go together", .{}),
         else => return err,
     };
     defer cdn.close();
