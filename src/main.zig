@@ -19,6 +19,8 @@ const usage =
     \\  extract [pattern]...       extract game files by root path (default: all)
     \\  mirror <dest> [--indices]  mirror the build's blobs into a pool, resumable
     \\  watch <dest>               poll every product channel, capture new builds
+    \\  changes <dest>             list this build's files, and keep the ones that
+    \\                             differ from the build listed before it
     \\  steam [<dest>]             poll the Steam branch table (no login needed)
     \\  steam-capture <dest>       download Steam depots (needs an owning account)
     \\
@@ -45,7 +47,9 @@ const usage =
     \\           --dry-run     list what would be written, extract nothing
     \\  watch    --interval <s>  loop every s seconds (default: one pass and exit)
     \\           --stagger <n>   one of n replicas: offset the first pass by my slot
-    \\           --data          mirror the full build when a new one appears
+    \\           --data          mirror the full build when a new one appears, and
+    \\                           keep the files it changed (as `changes` does)
+    \\  changes  --dry-run       count what differs, write nothing
     \\  steam    --app <spec,..> Steam apps, each <appid>[@<seconds>][:<branch>]: poll no
     \\                           more often than that, capture only that branch
     \\                           (default 2536520, D2R Infernal Edition)
@@ -70,6 +74,7 @@ const usage =
     \\  d2r-cdn --pool /data/pool extract -o /data/game
     \\  d2r-cdn mirror /data/pool --indices
     \\  d2r-cdn watch /data --interval 60 --data
+    \\  d2r-cdn --pool /data/pool changes /data
     \\  d2r-cdn steam s3://bucket/d2r --interval 900
     \\  d2r-cdn steam-capture s3://bucket/d2r --interval 20 --files '.*\.(exe|dll|pdb)$'
     \\
@@ -264,6 +269,11 @@ pub fn main(init: std.process.Init) !void {
         const dest = tact.Store.open(gpa, io_, spec, opts.s3) catch |err| fail("pool {s}: {s}", .{ spec, @errorName(err) });
         defer dest.close();
         _ = try mirror(cdn, dest, flags, null);
+    } else if (std.mem.eql(u8, cmd, "changes")) {
+        const spec = if (rest.items.len > 0) rest.items[0] else fail("changes needs a destination", .{});
+        const dest = tact.Store.open(gpa, io_, spec, opts.s3) catch |err| fail("{s}: {s}", .{ spec, @errorName(err) });
+        defer dest.close();
+        try captureChanges(gpa, arena, cdn, dest, opts.product, flags.dry_run);
     } else {
         fail("unknown command '{s}' (try --help)", .{cmd});
     }
@@ -549,6 +559,8 @@ fn watch(gpa: std.mem.Allocator, arena: std.mem.Allocator, base_opts: tact.Optio
 fn scanProduct(gpa: std.mem.Allocator, a: std.mem.Allocator, base_opts: tact.Options, product: []const u8, root: *tact.Store, pool: *tact.Store, flags: Flags) !void {
     var opts = base_opts;
     opts.product = product;
+    // Whatever is read back out of a build comes from the blobs just mirrored.
+    if (flags.data and opts.pool == null) opts.pool = pool.spec;
     const cdn = try tact.Cdn.open(gpa, io_, opts);
     defer cdn.close();
     if (cdn.build_config.len == 0) return error.NoBuild;
@@ -634,6 +646,11 @@ fn scanProduct(gpa: std.mem.Allocator, a: std.mem.Allocator, base_opts: tact.Opt
             captureBinaries(a, cdn, root, product) catch |err|
                 note("[watch] {s}: binaries: {s}\n", .{ product, @errorName(err) });
         }
+        // Not under the check above: it keeps its own record of the last build it
+        // listed, so one that failed half way is picked up again next pass.
+        captureChanges(gpa, a, cdn, root, product, false) catch |err| {
+            try alert(a, flags.webhook, try std.fmt.allocPrint(a, "{s} changes FAILED {s}: {s} (will retry)", .{ product, cdn.version, @errorName(err) }));
+        };
     }
 }
 
@@ -673,6 +690,127 @@ const MirrorLease = struct {
         try writeState(self.a, self.root, self.product, ".data-lease", try std.fmt.allocPrint(self.a, "{s} {d} {s}", .{ self.build, self.at, self.me }));
     }
 };
+
+/// What a build changed, kept as files. The pool holds every blob of every build but
+/// says nothing about what they are, so each build's root catalog is written out as
+/// `builds/<product>/<version>.root.tsv` (content key, path) and compared with the
+/// catalog of the build listed before it: the differences go to
+/// `<version>.changes.tsv`, and every added or modified file is decoded into
+/// `changes/<product>/<version>/`. The first build seen is the baseline and only
+/// gets its catalog - its files are the whole game, and they are in the pool.
+fn captureChanges(gpa: std.mem.Allocator, a: std.mem.Allocator, cdn: *tact.Cdn, root: *tact.Store, product: []const u8, dry_run: bool) !void {
+    const label = if (cdn.version.len != 0) cdn.version else cdn.build_config;
+    const prev = try readState(a, root, product, ".root");
+    if (std.mem.eql(u8, prev, label)) return;
+    const listed = cdn.root() catch return; // a product with no readable catalog
+    if (listed.len == 0) return;
+
+    const entries = try a.dupe(tact.RootEntry, listed);
+    std.mem.sort(tact.RootEntry, entries, {}, struct {
+        fn lt(_: void, x: tact.RootEntry, y: tact.RootEntry) bool {
+            return std.mem.lessThan(u8, x.path, y.path);
+        }
+    }.lt);
+    var catalog = std.Io.Writer.Allocating.init(a);
+    for (entries) |e| try catalog.writer.print("{s}\t{s}\n", .{ tact.hexHash(e.ckey), e.path });
+    if (!dry_run) try root.writeObject(a, try std.fmt.allocPrint(a, "builds/{s}/{s}.root.tsv", .{ product, label }), catalog.written());
+    note("[changes] {s} {s}: {d} files in the catalog\n", .{ product, label, entries.len });
+
+    if (prev.len == 0) {
+        if (!dry_run) try writeState(a, root, product, ".root", label);
+        return;
+    }
+    const prev_key = try std.fmt.allocPrint(a, "builds/{s}/{s}.root.tsv", .{ product, prev });
+    const prev_text = (try root.readObject(a, prev_key, null)) orelse return error.PreviousCatalogMissing;
+    var before = std.StringHashMap([]const u8).init(a);
+    var lines = std.mem.tokenizeScalar(u8, prev_text, '\n');
+    while (lines.next()) |l| {
+        const tab = std.mem.indexOfScalar(u8, l, '\t') orelse continue;
+        try before.put(l[tab + 1 ..], l[0..tab]);
+    }
+
+    // Resolve what has to be decoded to its archive slot first, so the pool is read
+    // in one sequential pass per archive.
+    const enc = try cdn.encoding();
+    const locs = try cdn.locations();
+    const Job = struct { path: []const u8, ckey: tact.Hash, arch: u32, off: u64 };
+    var jobs = std.array_list.Managed(Job).init(a);
+    var report = std.Io.Writer.Allocating.init(a);
+    var added: usize = 0;
+    var modified: usize = 0;
+    for (entries) |e| {
+        const hex = tact.hexHash(e.ckey);
+        const was = before.fetchRemove(e.path);
+        if (was) |kv| {
+            if (std.mem.eql(u8, kv.value, &hex)) continue;
+            try report.writer.print("M\t{s}\t{s}\t{s}\n", .{ e.path, kv.value, hex });
+            modified += 1;
+        } else {
+            try report.writer.print("A\t{s}\t\t{s}\n", .{ e.path, hex });
+            added += 1;
+        }
+        const l = if (enc.get(e.ckey)) |ek| locs.get(ek) else null;
+        try jobs.append(.{ .path = e.path, .ckey = e.ckey, .arch = if (l) |x| x.arch else std.math.maxInt(u32), .off = if (l) |x| x.off else 0 });
+    }
+    // What is left in `before` is in no path of this build. In path order, like the rest.
+    const gone = try a.alloc([]const u8, before.count());
+    var it = before.iterator();
+    var n_gone: usize = 0;
+    while (it.next()) |kv| : (n_gone += 1) gone[n_gone] = kv.key_ptr.*;
+    std.mem.sort([]const u8, gone, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    for (gone) |path| try report.writer.print("D\t{s}\t{s}\t\n", .{ path, before.get(path).? });
+
+    note("[changes] {s} {s} against {s}: {d} added, {d} modified, {d} removed\n", .{ product, label, prev, added, modified, gone.len });
+    if (dry_run) {
+        try out.writeAll(report.written());
+        return;
+    }
+    const head = try std.fmt.allocPrint(a, "# {s} {s} against {s}: {d} added, {d} modified, {d} removed\n", .{ product, label, prev, added, modified, gone.len });
+    try root.writeObject(a, try std.fmt.allocPrint(a, "builds/{s}/{s}.changes.tsv", .{ product, label }), try std.mem.concat(a, u8, &.{ head, report.written() }));
+
+    std.mem.sort(Job, jobs.items, {}, struct {
+        fn less(_: void, x: Job, y: Job) bool {
+            return if (x.arch == y.arch) x.off < y.off else x.arch < y.arch;
+        }
+    }.less);
+    var file_arena = std.heap.ArenaAllocator.init(gpa);
+    defer file_arena.deinit();
+    var wrote: usize = 0;
+    var have: usize = 0;
+    var failed: usize = 0;
+    var bytes: u64 = 0;
+    for (jobs.items) |j| {
+        _ = file_arena.reset(.retain_capacity);
+        const fa = file_arena.allocator();
+        const key = try std.fmt.allocPrint(fa, "changes/{s}/{s}/{s}", .{ product, label, relPath(j.path) });
+        if ((root.objectSize(fa, key) catch null) != null) {
+            have += 1;
+            continue; // kept by a pass that did not finish
+        }
+        const data = cdn.extract(j.ckey) catch |err| {
+            failed += 1;
+            if (failed < 20) note("  {s}: {s}\n", .{ j.path, @errorName(err) });
+            continue;
+        };
+        defer cdn.gpa.free(data);
+        root.writeObject(fa, key, data) catch |err| {
+            failed += 1;
+            if (failed < 20) note("  {s}: {s}\n", .{ key, @errorName(err) });
+            continue;
+        };
+        wrote += 1;
+        bytes += data.len;
+        if (wrote % 500 == 0) note("  {d}/{d} files, {d:.1} MB\n", .{ wrote + have, jobs.items.len, mb(bytes) });
+    }
+    note("[changes] {s} {s}: {d} kept ({d:.1} MB), {d} already there, {d} failed -> changes/{s}/{s}/\n", .{ product, label, wrote, mb(bytes), have, failed, product, label });
+    // The record of the last build listed moves only once all of it is kept.
+    if (failed != 0) return error.ChangesIncomplete;
+    try writeState(a, root, product, ".root", label);
+}
 
 /// Decode this build's install files (the exes and dlls) into
 /// `binaries/<product>-<build>/`. Cheap next to the archives - about 88MB for osi -

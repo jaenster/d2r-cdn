@@ -36,6 +36,7 @@ d2r-cdn fetch D2R.exe -o ./bin            # install files (exe/dll), md5-verifie
 d2r-cdn extract 'data:*/excel/*' -o ./out # game files by root path
 d2r-cdn mirror /data/pool --indices       # resumable blob mirror of a build
 d2r-cdn watch /data --interval 60 --data  # poll every channel, capture new builds
+d2r-cdn --pool /data/pool changes /data   # keep the files this build changed
 d2r-cdn steam                             # what Steam is serving (no login needed)
 ```
 
@@ -47,6 +48,30 @@ Options worth knowing (`--help` has the rest):
 
 Extraction is resumable and verified: files already on disk are skipped, and every
 decoded file is checked against its CKey.
+
+### What a build changed
+
+A pool holds every blob of every build and says nothing about what they are. `changes`
+(and `watch --data`, which runs it for each new build) keeps the readable side:
+
+```
+builds/<product>/<version>.root.tsv      # the whole catalog: content key, path
+builds/<product>/<version>.changes.tsv   # A/M/D, path, old key, new key
+changes/<product>/<version>/...          # every added or modified file, decoded
+state/<product>.root                     # the last build listed
+```
+
+A build is compared with the one listed before it. The first build seen is the
+baseline and gets only its catalog: its files are the whole game, and they are in the
+pool. Any single file of any build can still be read back out of it:
+
+```
+d2r-cdn --pool /data/pool --build-config <hash> --cdn-config <hash> \
+        extract 'data:data/global/excel/*' -o ./out
+```
+
+`--build-config` and `--cdn-config` open a build the version service no longer lists;
+both hashes are in `builds/<product>/<version>.json`.
 
 ### Mirroring to object storage
 
