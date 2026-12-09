@@ -693,6 +693,11 @@ pub const Cdn = struct {
 
     /// The size the CDN reports for a blob, or null if it will not say.
     pub fn remoteSize(self: *Cdn, url: []const u8) !?u64 {
+        // a pooled connection the CDN closed under us: one clean retry, as httpGet does
+        return self.headSize(url) catch self.headSize(url);
+    }
+
+    fn headSize(self: *Cdn, url: []const u8) !?u64 {
         var redirect_buf: [8 * 1024]u8 = undefined;
         var req = try self.client.request(.HEAD, try std.Uri.parse(url), .{});
         defer req.deinit();

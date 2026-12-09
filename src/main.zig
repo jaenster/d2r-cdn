@@ -460,8 +460,8 @@ fn extract(gpa: std.mem.Allocator, cdn: *tact.Cdn, patterns: []const []const u8,
 }
 
 fn mirror(cdn: *tact.Cdn, dest: *tact.Store, flags: Flags, lease: ?*MirrorLease) !u64 {
-    const blobs = try cdn.blobs(cdn.gpa, .{ .indices_only = flags.indices, .max_archives = flags.max });
-    defer cdn.gpa.free(blobs);
+    // The list owns the hashes it derives for loose files; both die with the client.
+    const blobs = try cdn.blobs(cdn.scratch(), .{ .indices_only = flags.indices, .max_archives = flags.max });
     note("[mirror] {s} build {s} -> {s}  ({d} blobs)\n", .{ cdn.opts.product, cdn.version, dest.spec, blobs.len });
 
     var got: u64 = 0;
@@ -486,6 +486,8 @@ fn mirror(cdn: *tact.Cdn, dest: *tact.Store, flags: Flags, lease: ?*MirrorLease)
         }
     }
     note("\n[mirror] {d} blobs fetched, {d} failed\n", .{ got, failed });
+    // A build with a blob missing is not mirrored: say so, and let the caller come back.
+    if (failed != 0) return error.MirrorIncomplete;
     return got;
 }
 
